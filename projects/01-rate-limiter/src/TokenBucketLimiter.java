@@ -15,22 +15,23 @@ public class TokenBucketLimiter implements RateLimiter {
     }
 
     @Override
-    public Decision tryAcquire(String clientId, long cost) {
-
-        if (clientId == null || clientId.isBlank() || cost <= 0) throw new IllegalArgumentException();
-
+    public CheckDecision check(String clientId, long cost) {
         updateTokens(clientId);
 
         Bucket bucket = map.get(clientId);
 
         boolean allowed = bucket.tokensRemaining >= cost;
 
-        if (allowed) bucket.tokensRemaining -= cost;
-        return new Decision(
+        return new CheckDecision(cost, new Decision(
                 allowed,
-                (long) bucket.tokensRemaining,
-                allowed? 0 : (long) (cost <= capacity ? Math.ceil((cost - bucket.tokensRemaining) / refillPerSecond * 1000.0) : -1)
-                );
+                allowed ? (long) bucket.tokensRemaining - cost : (long) bucket.tokensRemaining,
+                allowed? 0 : (long) (cost <= capacity ? Math.ceil((cost - bucket.tokensRemaining) / refillPerSecond * 1000.0) : -1))
+        );
+    }
+
+    @Override
+    public void commit(String clientId, long cost, CheckDecision checkDecision) {
+        map.get(clientId).tokensRemaining -= checkDecision.cost;
     }
 
     public void updateTokens(String clientId) {

@@ -17,9 +17,7 @@ public class SlidingWindowLimiter implements RateLimiter {
     }
 
     @Override
-    public Decision tryAcquire(String clientId, long cost) {
-        if (clientId == null || clientId.isBlank() || cost <= 0) throw new IllegalArgumentException();
-
+    public CheckDecision check(String clientId, long cost) {
         if (!map.containsKey(clientId)) {
             map.put(clientId, new ArrayDeque<>());
         }
@@ -32,13 +30,15 @@ public class SlidingWindowLimiter implements RateLimiter {
         }
 
         if (queue.size() >= maxRequests) {
-            return new Decision(false, 0, windowMillis + queue.peek() - timeNow);
+            return new CheckDecision(timeNow, new Decision(false, 0, windowMillis + queue.peek() - timeNow));
         }
 
-        queue.add(timeNow);
+        return new CheckDecision(timeNow, new Decision(true, maxRequests - queue.size() - 1, 0));
+    }
 
-        return new Decision(true, maxRequests - queue.size(), 0);
-
-
+    @Override
+    public void commit(String clientId, long cost, CheckDecision checkDecision) {
+        Queue<Long> queue = map.get(clientId);
+        queue.add(checkDecision.cost);
     }
 }
