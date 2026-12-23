@@ -1,11 +1,13 @@
 import java.util.HashMap;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.locks.ReentrantLock;
 
 public class TokenBucketLimiter implements RateLimiter {
     long capacity;
     double refillPerSecond;
     Clock clock;
 
-    HashMap<String, Bucket> map = new HashMap<>();
+    ConcurrentHashMap<String, TokenBucketLimiterQueue> map = new ConcurrentHashMap<>();
 
     public TokenBucketLimiter(long capacity, double refillPerSecond, Clock clock) {
         if (capacity <= 0 || refillPerSecond <= 0 || clock == null) throw new IllegalArgumentException();
@@ -18,7 +20,8 @@ public class TokenBucketLimiter implements RateLimiter {
     public CheckDecision check(String clientId, long cost) {
         updateTokens(clientId);
 
-        Bucket bucket = map.get(clientId);
+
+        Bucket bucket = map.get(clientId).bucket();
 
         boolean allowed = bucket.tokensRemaining >= cost;
 
@@ -31,15 +34,27 @@ public class TokenBucketLimiter implements RateLimiter {
 
     @Override
     public void commit(String clientId, long cost, CheckDecision checkDecision) {
-        map.get(clientId).tokensRemaining -= checkDecision.cost;
+        try {
+            map.get(clientId).bucket().tokensRemaining -= checkDecision.cost;
+        } finally {
+            map.get(clientId).lock().unlock();
+        }
+    }
+
+    @Override
+    public ReentrantLock getLock(String clientId) {
+        return map.get(clientId).lock();
     }
 
     public void updateTokens(String clientId) {
         long timeNowMillis = clock.nowMillis();
+
         if (!map.containsKey(clientId)) {
-            map.put(clientId, new Bucket(capacity, timeNowMillis));
+            map.computeIfAbsent(clientId, _ -> new TokenBucketLimiterQueue(new Bucket(capacity, timeNowMillis), new ReentrantLock()));
+            map.get(clientId).lock().lock();
         } else {
-            Bucket bucket = map.get(clientId);
+            map.get(clientId).lock().lock();
+            Bucket bucket = map.get(clientId).bucket();
             double differenceTimeInSeconds = (timeNowMillis - bucket.lastUpdated) / 1000.0;
 
             bucket.lastUpdated = timeNowMillis;

@@ -4,6 +4,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
@@ -35,6 +36,8 @@ public class CompositeLimiter implements RateLimiter {
         if(allAllowed) {
             rateLimiters.forEach(rateLimiter -> rateLimiter.commit(clientId, cost, checkDecisionMap.get(rateLimiter)));
             return new Decision(true, minimumRemaining, 0);
+        } else {
+            rateLimiters.forEach(rateLimiter -> rateLimiter.getLock(clientId).unlock());
         }
 
         boolean ifAnyRequestCanNeverSucceed = checkDecisionMap.values().stream()
@@ -59,5 +62,10 @@ public class CompositeLimiter implements RateLimiter {
     @Override
     public void commit(String clientId, long cost, CheckDecision checkDecision) {
 
+    }
+
+    @Override
+    public ReentrantLock getLock(String clientId) {
+        return null;
     }
 }

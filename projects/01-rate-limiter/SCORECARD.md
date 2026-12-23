@@ -20,9 +20,10 @@ The round score is the average of the four areas.
 | 1 | R1: Token bucket | 4 | **6.0 / 10** |
 | 2 | R2: Sliding window | 3 | **7.0 / 10** |
 | 3 | R3: Composite | 2 (+ open gaps) | **7.0 / 10** |
-| | **Overall (average)** | | **6.7 / 10** |
+| 4 | R4: Concurrency | 2 (+ open gaps) | **6.5 / 10** |
+| | **Overall (average)** | | **6.6 / 10** |
 
-**Trend: improving ↑.** Fewer attempts each round, and the design work in Round 3 was the strongest so far.
+**Trend: steady →.** Attempts fell 4 → 3 → 2 → 2. Round 4 passes every required stress test, but the locking design is fragile (lock and unlock in different methods), which pulled code quality down.
 
 ---
 
@@ -124,7 +125,7 @@ The round score is the average of the four areas.
 - ✅ Only 2 attempts.
 
 ### Bugs left open
-- ❌ **No validation in the composite.** `tryAcquire(null, 1)`, `(" ", 1)` and `("a", 0)` are all **allowed**.
+- ✅ ~~**No validation in the composite.**~~ Fixed during Round 4: the composite's `tryAcquire` now validates.
 - ❌ **An empty limiter list allows everything** (`allMatch` on an empty stream is `true`).
 - ❌ **The same limiter passed twice crashes** (`Collectors.toMap` duplicate key).
 - ⚠️ The composite's `check`/`commit` stubs return `null`, so nesting composites would throw a `NullPointerException`.
@@ -143,13 +144,58 @@ The round score is the average of the four areas.
 | **Fixes applied only partly or not at all** | 3 times (R1 line 42, R1 `ceil`, R2 `+`) | After each fix, re-read the exact line against the suggestion |
 | **Not running the tests before asking for review** | Round 1, attempt 3 (a regression) | Always run `VisibleTests` first. It takes 2 seconds |
 | **Validation only on the main class** | R1 at first, R3 composite | Every public entry point validates its own input |
+| **Resource acquired in one method, released in another** (lock in `check`, unlock in `commit`/caller) | R4, both attempts | Acquire and release in the same method, inside one `try`/`finally` |
 
 ### Strengths
 - Picks the right data structures (`Bucket` class, `ArrayDeque`, a receipt object).
 - Good design instinct: arrived at the two-phase commit and reused `now` across both phases.
-- Learns from feedback: validation was correct first time in R2, and the attempt count fell 4 → 3 → 2.
+- Learns from feedback: validation was correct first time in R2, and the attempt count fell 4 → 3 → 2 → 2.
+- Concurrency basics are solid: per-client locks, `computeIfAbsent`, `try`/`finally`, and no over-admission under 200 threads.
 
 ---
 
-## Next: Round 4, R4 Concurrency
-To score: thread safety without a global lock, no over-admission under N threads, and safe per-client locking in the composite. Close the Round 3 gaps first.
+## Round 4: R4 Concurrency (6.5 / 10)
+
+To score: thread safety without a global lock, no over-admission under N threads, and safe per-client locking in the composite.
+
+| Correctness | Code quality | Iteration | Edge cases |
+|---|---|---|---|
+| 8 | 5 | 7 | 6 |
+
+### Attempt log
+| # | Visible tests | Stress tests (fresh threads, 3 s timeout) | What happened |
+|---|---|---|---|
+| 1 | 9 / 9 | 3 / 13 | Per-client `ReentrantLock` in a holder record (good). But the lock is taken in `check` and released in `commit`, so **every rejection leaks the lock**: other threads for that client hang forever |
+| 2 | 9 / 9 ✅ | 13 / 13 ✅, plus 4 of 7 harder checks | Rejections now unlock, state is created with `computeIfAbsent`, the bucket refills under the lock, and both `commit`s use `try`/`finally`. Still locks in `check` rather than in the caller. Two composites over the same limiters in opposite order **deadlock** |
+
+### Mistakes
+| # | Mistake | Type |
+|---|---|---|
+| 1 | Lock taken in `check`, released only in `commit`. A rejected request never reaches `commit`, so the lock is never released (single limiters) | Lock leak → hang |
+| 2 | `containsKey` + `put` kept with `ConcurrentHashMap`. Two threads can create two states (and two locks) for one new client | Check-then-act race |
+| 3 | `commit` looks the lock up in the map again, and can get a different lock than `check` took. `unlock()` then throws, and the real lock leaks | Lock identity |
+| 4 | Token bucket refill (`updateTokens`) runs **before** taking the lock | Unprotected write |
+| 5 | Bucket's `commit` has no `try`/`finally` (the window's does). In the composite, a `check` that throws midway leaks every lock already taken | Exception safety |
+
+| 6 | Lock still taken in `check` and released in `commit` or in the caller's reject branch: three release paths to keep in sync | Fragile design |
+| 7 | Bucket reads the clock **before** waiting for the lock. A thread that waits can refill with a negative elapsed time and move `lastUpdated` backwards (real clock only) | Ordering |
+| 8 | Lock order comes from each composite's list order, so two composites with opposite orders deadlock | Lock ordering |
+| 9 | `containsKey` before `computeIfAbsent` (bucket) is redundant | Cleanup |
+
+### Done well
+- ✅ A lock **per client**, stored with the client's state: no global bottleneck (a held lock on client x doesn't slow client y).
+- ✅ The composite takes locks in list order (via a sequential stream) and releases all of them on the reject path.
+- ✅ Used `ReentrantLock` rather than `synchronized`, so a variable number of locks can be held.
+- ✅ Fixed attempt 1's hang in one round. No over-admission with 200 threads, including composite and direct calls mixed on the same window.
+
+### Bugs left open
+- ❌ **Deadlock** when two composites share limiters in a different order. Fix: lock in one global order (e.g. sort limiters by a fixed id before locking).
+- ⚠️ Clock read before the lock in the bucket (move `clock.nowMillis()` after `lock()`).
+- ⚠️ A `check` that throws partway through the composite leaks the locks already taken.
+- ⚠️ Lock/unlock split across methods: works now, but any new code path can leak a lock.
+- Open from Round 3: empty limiter list allows everything, duplicate limiter crashes, composite stubs return `null`, float drift.
+
+---
+
+## Next
+All four requirements now pass their required tests. Optional R4 hardening: move lock/unlock into the caller, use a global lock order, read the clock after locking. Then the bonus (idle-client eviction) or Project 2.

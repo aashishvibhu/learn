@@ -1,13 +1,14 @@
 import java.util.ArrayDeque;
-import java.util.HashMap;
 import java.util.Queue;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.locks.ReentrantLock;
 
 public class SlidingWindowLimiter implements RateLimiter {
     int maxRequests;
     long windowMillis;
     Clock clock;
 
-    HashMap<String, Queue<Long>> map = new HashMap<>();
+    ConcurrentHashMap<String, SlidingWindowLimiterQueue> map = new ConcurrentHashMap<>();
 
     public SlidingWindowLimiter(int maxRequests, long windowMillis, Clock clock) {
         if (maxRequests <= 0 || windowMillis <= 0 || clock == null) throw new IllegalArgumentException();
@@ -18,11 +19,11 @@ public class SlidingWindowLimiter implements RateLimiter {
 
     @Override
     public CheckDecision check(String clientId, long cost) {
-        if (!map.containsKey(clientId)) {
-            map.put(clientId, new ArrayDeque<>());
-        }
+        map.computeIfAbsent(clientId,_ -> new SlidingWindowLimiterQueue(new ArrayDeque<>(), new ReentrantLock()));
 
-        Queue<Long> queue = map.get(clientId);
+        map.get(clientId).lock().lock();
+
+        Queue<Long> queue = map.get(clientId).queue();
         long timeNow = clock.nowMillis();
 
         while (!queue.isEmpty() && queue.peek() <= timeNow - windowMillis) {
@@ -38,7 +39,16 @@ public class SlidingWindowLimiter implements RateLimiter {
 
     @Override
     public void commit(String clientId, long cost, CheckDecision checkDecision) {
-        Queue<Long> queue = map.get(clientId);
-        queue.add(checkDecision.cost);
+        try {
+            Queue<Long> queue = map.get(clientId).queue();
+            queue.add(checkDecision.cost);
+        } finally {
+            map.get(clientId).lock().unlock();
+        }
+    }
+
+    @Override
+    public ReentrantLock getLock(String clientId) {
+        return map.get(clientId).lock();
     }
 }
